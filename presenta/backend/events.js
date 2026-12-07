@@ -9,24 +9,6 @@ const toIso = (v) => {
   return isNaN(d) ? null : d.toISOString();
 };
 
-const ATTEND_WINDOW_MS = 5 * 60 * 1000;
-
-const distanceM = (a, b) => {
-  const R = 6371000;
-  const rad = (d) => (d * Math.PI) / 180;
-  const dLat = rad(b.lat - a.lat);
-  const dLng = rad(b.lng - a.lng);
-  const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng / 2) ** 2;
-  return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
-};
-
-const geoIn = (b) => {
-  if (!b || b.lat === undefined || b.lng === undefined || b.lat === null || b.lng === null || b.lat === '' || b.lng === '') return null;
-  const lat = Number(b.lat);
-  const lng = Number(b.lng);
-  return isFinite(lat) && isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180 ? { lat, lng } : null;
-};
-
 const phaseOf = (e) => {
   if (e.status !== 'published') return e.status;
   const t = Date.now();
@@ -58,6 +40,11 @@ const eligible = (e, u) => {
   return list.includes(String(u.department || '').toLowerCase());
 };
 
+const feeOf = (e) => {
+  const s = db.data.settings;
+  return e.is_paid ? Math.round(Number(e.ticket_price) * Number(e.seat_limit) * Number(s.paid_rate)) / 100 : Number(s.free_fee);
+};
+
 const present = (e, user) => {
   const out = { ...e };
   delete out.qr_token;
@@ -68,8 +55,9 @@ const present = (e, user) => {
   const org = orgOf(e);
   out.org_name = org ? org.name : '';
   out.org_department = org ? org.department || '' : '';
+  if (user.role !== 'student') out.fee_due = feeOf(e);
   if (user.role === 'student') {
-    delete out.geo;
+    delete out.payment;
     out.for_dept = e.audience
       ? e.audience.department === user.department
       : String(e.eligibility || 'All').split(',').map((x) => x.trim().toLowerCase()).includes(String(user.department || '').toLowerCase());
@@ -83,7 +71,7 @@ const orgGate = (u) => {
   const org = db.data.orgs.find((o) => o.id === u.org_id);
   if (!org) return 'No organization is linked to this account';
   if (org.suspended) return 'Your organization is suspended';
-  if (org.status !== 'accredited') return org.accreditation_expired ? 'Your organization accreditation has expired. SAO needs to check and approve it again.' : 'Your organization has not been verified by SAO yet';
+  if (org.status !== 'accredited') return 'Your organization has not been verified by SAO yet';
   return null;
 };
 
@@ -119,15 +107,12 @@ const parseEvent = (b, org) => {
   const aud = audienceOf(b, org);
   const paid = Boolean(b.is_paid);
   const price = paid ? Math.round(Number(b.ticket_price) * 100) / 100 : 0;
-  const radius = Math.round(Number(b.radius_m || 50));
-  const geo = geoIn({ lat: b.geo_lat, lng: b.geo_lng });
   if (!title || !venue) return { error: 'Title and venue are required' };
   if (!starts || !ends) return { error: 'Valid start and end date and time are required' };
   if (new Date(ends) <= new Date(starts)) return { error: 'End time must be after the start time' };
   if (!(limit >= 1 && limit <= 100000)) return { error: 'Seat limit must be a positive number' };
   if (aud.error) return { error: aud.error };
   if (paid && !(price > 0 && price <= 100000)) return { error: 'Enter a ticket price greater than zero' };
-  if (!(radius >= 5 && radius <= 1000)) return { error: 'Attendance radius must be between 5 and 1000 meters' };
   return {
     value: {
       title,
@@ -140,9 +125,7 @@ const parseEvent = (b, org) => {
       eligibility: aud.eligibility,
       audience: aud.audience,
       is_paid: paid,
-      ticket_price: price,
-      radius_m: radius,
-      geo
+      ticket_price: price
     }
   };
 };
@@ -182,9 +165,7 @@ const attendanceRows = (e) =>
         year: s.year || '',
         reserved_at: r.reserved_at,
         attended: Boolean(r.attended),
-        attended_at: r.attended_at || null,
-        left: Boolean(r.left_at),
-        left_at: r.left_at || null
+        attended_at: r.attended_at || null
       };
     });
 
@@ -213,9 +194,7 @@ const canSeeReport = (u, r) => {
 const mount = (app) => {
   const orgAccess = [authenticate, requireRole('organization'), requirePriv('manage_events')];
 
-  app.get('/api/events', authenticate, wrap(async (req, res) => {
-    await db.ready; // FORCE SYNC WITH SUPABASE BEFORE FETCHING
-    
+  app.get('/api/events', authenticate, wrap((req, res) => {
     const u = req.user;
     let list = db.data.events;
     if (u.role === 'student') list = list.filter((e) => e.status === 'published');
@@ -233,7 +212,7 @@ const mount = (app) => {
     res.json(out);
   }));
 
-  app.post('/api/events', ...orgAccess, wrap(async (req, res) => {
+  app.post('/api/events', ...orgAccess, wrap((req, res) => {
     const blocked = orgGate(req.user);
     if (blocked) return res.status(403).json({ message: blocked });
     const org = db.data.orgs.find((o) => o.id === req.user.org_id);
@@ -250,12 +229,12 @@ const mount = (app) => {
       created_at: db.now()
     };
     db.data.events.push(e);
-    await db.save();
+    db.save();
     db.log(req.user, 'event_create', e.title + ' (draft)');
     res.status(201).json(present(e, req.user));
   }));
 
-  app.put('/api/events/:id', ...orgAccess, wrap(async (req, res) => {
+  app.put('/api/events/:id', ...orgAccess, wrap((req, res) => {
     const e = findEvent(req, res, 'own');
     if (!e) return;
     const blocked = orgGate(req.user);
@@ -266,32 +245,49 @@ const mount = (app) => {
     if (e.status === 'published') {
       parsed.value.is_paid = e.is_paid;
       parsed.value.ticket_price = e.ticket_price;
+      if (e.payment && parsed.value.seat_limit > e.payment.seat_limit) {
+        return res.status(400).json({ message: 'Seat limit cannot exceed the ' + e.payment.seat_limit + ' seats covered by your payment' });
+      }
     }
     const taken = activeRegs(e.id).length;
     if (parsed.value.seat_limit < taken) {
       return res.status(400).json({ message: 'Seat limit cannot be lower than the ' + taken + ' seats already reserved' });
     }
     Object.assign(e, parsed.value);
-    await db.save();
+    db.save();
     db.log(req.user, 'event_edit', e.title);
     res.json(present(e, req.user));
   }));
 
-  app.post('/api/events/:id/submit', ...orgAccess, wrap(async (req, res) => {
-    await db.ready; 
+  app.post('/api/events/:id/submit', ...orgAccess, wrap((req, res) => {
     const e = findEvent(req, res, 'own');
     if (!e) return;
     const blocked = orgGate(req.user);
     if (blocked) return res.status(403).json({ message: blocked });
     if (!['draft', 'rejected'].includes(e.status)) return res.status(400).json({ message: 'This event cannot be submitted' });
     if (new Date(e.ends_at) < new Date()) return res.status(400).json({ message: 'This event has already ended' });
+    const st = db.data.settings;
+    if (!st.wallet_qr) return res.status(400).json({ message: 'SAO has not set up the payment wallet yet. Please try again later.' });
+    const reference = clean(req.body && req.body.reference);
+    if (reference.length < 4) return res.status(400).json({ message: 'Enter the payment reference number' });
+    const amount = feeOf(e);
+    e.payment = {
+      amount,
+      reference,
+      payer: clean(req.body && req.body.payer),
+      is_paid: e.is_paid,
+      seat_limit: e.seat_limit,
+      rate: e.is_paid ? Number(st.paid_rate) : Number(st.free_fee),
+      status: 'submitted',
+      submitted_at: db.now()
+    };
     e.status = 'pending';
     e.registration = 'closed';
     e.approval_note = '';
-    await db.save();
-    db.log(req.user, 'event_submit', e.title);
+    db.save();
+    db.log(req.user, 'event_submit', e.title + ' fee ' + amount + ' ref ' + reference);
     const org = orgOf(e);
-    approvers().forEach((a) => db.notify(a.id, 'Event awaiting approval', '"' + e.title + '" from ' + (org ? org.name : 'an organization') + ' was submitted and needs SAO approval.'));
+    approvers().forEach((a) => db.notify(a.id, 'Event awaiting approval', '"' + e.title + '" from ' + (org ? org.name : 'an organization') + ' paid ' + amount + ' (ref ' + reference + ') and needs SAO approval.'));
     res.json(present(e, req.user));
   }));
 
@@ -299,6 +295,54 @@ const mount = (app) => {
     if (req.user.role === 'student') return res.status(403).json({ message: 'Not allowed' });
     res.json(db.data.settings);
   });
+
+  app.put('/api/settings', authenticate, requirePriv('manage_subscriptions'), wrap((req, res) => {
+    const b = req.body || {};
+    const st = db.data.settings;
+    if (b.paid_rate !== undefined) {
+      const v = Number(b.paid_rate);
+      if (!(v >= 0 && v <= 100)) return res.status(400).json({ message: 'Rate must be between 0 and 100' });
+      st.paid_rate = v;
+    }
+    if (b.free_fee !== undefined) {
+      const v = Number(b.free_fee);
+      if (!(v >= 0 && v <= 1000000)) return res.status(400).json({ message: 'Enter a valid fee' });
+      st.free_fee = v;
+    }
+    if (b.wallet_name !== undefined) st.wallet_name = clean(b.wallet_name);
+    if (b.wallet_number !== undefined) st.wallet_number = clean(b.wallet_number);
+    if (b.wallet_qr !== undefined) {
+      const q = String(b.wallet_qr);
+      if (q && (!/^data:image\/(png|jpeg|jpg|webp|gif);base64,/.test(q) || q.length > 3000000)) {
+        return res.status(400).json({ message: 'Upload a valid QR image under 2 MB' });
+      }
+      st.wallet_qr = q;
+    }
+    db.save();
+    db.log(req.user, 'settings_update', 'rate ' + st.paid_rate + '% free ' + st.free_fee);
+    res.json(st);
+  }));
+
+  app.get('/api/payments', authenticate, requirePriv('manage_subscriptions'), wrap((req, res) => {
+    const list = db.data.events
+      .filter((e) => e.payment)
+      .map((e) => ({
+        id: e.id,
+        title: e.title,
+        org_name: (orgOf(e) || {}).name || '',
+        is_paid: e.is_paid,
+        ticket_price: e.ticket_price,
+        seat_limit: e.payment.seat_limit,
+        amount: e.payment.amount,
+        reference: e.payment.reference,
+        payer: e.payment.payer,
+        submitted_at: e.payment.submitted_at,
+        payment_status: e.payment.status,
+        event_status: e.status
+      }))
+      .sort((a, b) => b.submitted_at.localeCompare(a.submitted_at));
+    res.json(list);
+  }));
 
   app.get('/api/approvals', authenticate, requirePriv('approve_events'), wrap((req, res) => {
     const list = db.data.events
@@ -308,7 +352,7 @@ const mount = (app) => {
     res.json(list);
   }));
 
-  app.post('/api/events/:id/approval', authenticate, requirePriv('approve_events'), wrap(async (req, res) => {
+  app.post('/api/events/:id/approval', authenticate, requirePriv('approve_events'), wrap((req, res) => {
     const e = db.data.events.find((x) => x.id === req.params.id);
     if (!e) return res.status(404).json({ message: 'Event not found' });
     if (e.status !== 'pending') return res.status(400).json({ message: 'This event is not waiting for approval' });
@@ -316,6 +360,7 @@ const mount = (app) => {
     const note = clean(req.body && req.body.note);
     if (!['approve', 'reject'].includes(decision)) return res.status(400).json({ message: 'Invalid decision' });
     if (decision === 'reject' && !note) return res.status(400).json({ message: 'Provide a reason for disapproval' });
+    if (e.payment) e.payment.status = decision === 'approve' ? 'verified' : 'rejected';
     if (decision === 'approve') {
       e.status = 'published';
       e.registration = 'open';
@@ -327,26 +372,26 @@ const mount = (app) => {
     }
     e.decided_by = req.user.id;
     e.decided_at = db.now();
-    await db.save();
+    db.save();
     db.log(req.user, 'event_' + (decision === 'approve' ? 'approved' : 'disapproved'), e.title);
     const msg = decision === 'approve'
-      ? db.withNote('"' + e.title + '" was approved by SAO and is now published.', note, req.user)
+      ? '"' + e.title + '" was approved by SAO and is now published.'
       : '"' + e.title + '" was disapproved by SAO. Reason: ' + note;
     officersOf(e).forEach((u) => db.notify(u.id, decision === 'approve' ? 'Event approved' : 'Event disapproved', msg));
     res.json({ message: decision === 'approve' ? 'Event approved' : 'Event disapproved', event: present(e, req.user) });
   }));
 
-  app.post('/api/events/:id/registration', ...orgAccess, wrap(async (req, res) => {
+  app.post('/api/events/:id/registration', ...orgAccess, wrap((req, res) => {
     const e = findEvent(req, res, 'own');
     if (!e) return;
     if (e.status !== 'published') return res.status(400).json({ message: 'Publish the event first' });
     e.registration = req.body && req.body.open ? 'open' : 'closed';
-    await db.save();
+    db.save();
     db.log(req.user, 'registration_' + e.registration, e.title);
     res.json(present(e, req.user));
   }));
 
-  app.delete('/api/events/:id', ...orgAccess, wrap(async (req, res) => {
+  app.delete('/api/events/:id', ...orgAccess, wrap((req, res) => {
     const e = findEvent(req, res, 'own');
     if (!e) return;
     if (e.status !== 'draft' && activeRegs(e.id).length) {
@@ -354,7 +399,7 @@ const mount = (app) => {
     }
     db.data.events = db.data.events.filter((x) => x.id !== e.id);
     db.data.registrations = db.data.registrations.filter((r) => r.event_id !== e.id);
-    await db.save();
+    db.save();
     db.log(req.user, 'event_delete', e.title);
     res.json({ message: 'Event deleted' });
   }));
@@ -370,13 +415,12 @@ const mount = (app) => {
     const e = findEvent(req, res, 'own');
     if (!e) return;
     if (e.status !== 'published') return res.status(400).json({ message: 'Publish the event to display its QR code' });
-    if (!e.geo) return res.status(400).json({ message: 'Set the venue point and check-in radius before displaying the QR code' });
     const code = 'PRESENTA|' + e.id + '|' + e.qr_token;
     const image = await QRCode.toDataURL(code, { width: 360, margin: 2 });
     res.json({ code, image });
   }));
 
-  app.post('/api/events/:id/register', authenticate, requireRole('student'), wrap(async (req, res) => {
+  app.post('/api/events/:id/register', authenticate, requireRole('student'), wrap((req, res) => {
     const e = db.data.events.find((x) => x.id === req.params.id && x.status === 'published');
     const u = req.user;
     if (!e) return res.status(404).json({ message: 'Event not found' });
@@ -399,13 +443,13 @@ const mount = (app) => {
       attended: false
     };
     db.data.registrations.push(reg);
-    await db.save();
+    db.save();
     db.log(u, 'seat_reserve', e.title + ' seat ' + seat);
     db.notify(u.id, 'Seat confirmed', 'Seat ' + seat + ' is reserved for "' + e.title + '" at ' + e.venue + '.');
     res.status(201).json({ message: 'Seat ' + seat + ' confirmed', registration: reg });
   }));
 
-  app.delete('/api/events/:id/register', authenticate, requireRole('student'), wrap(async (req, res) => {
+  app.delete('/api/events/:id/register', authenticate, requireRole('student'), wrap((req, res) => {
     const e = db.data.events.find((x) => x.id === req.params.id);
     const reg = db.data.registrations.find((r) => r.event_id === req.params.id && r.student_id === req.user.id && r.status === 'reserved');
     if (!e || !reg) return res.status(404).json({ message: 'No seat found for this event' });
@@ -413,7 +457,7 @@ const mount = (app) => {
     if (phaseOf(e) !== 'upcoming') return res.status(400).json({ message: 'You cannot cancel after the event has started' });
     reg.status = 'cancelled';
     reg.cancelled_at = db.now();
-    await db.save();
+    db.save();
     db.log(req.user, 'seat_cancel', e.title);
     db.notify(req.user.id, 'Seat cancelled', 'Your seat for "' + e.title + '" was cancelled.');
     res.json({ message: 'Seat cancelled' });
@@ -431,7 +475,7 @@ const mount = (app) => {
     res.json(out);
   }));
 
-  app.post('/api/attendance/scan', authenticate, requireRole('student'), wrap(async (req, res) => {
+  app.post('/api/attendance/scan', authenticate, requireRole('student'), wrap((req, res) => {
     const reject = (message, status) => res.status(status || 400).json({ valid: false, message });
     const parts = clean(req.body && req.body.code).split('|');
     if (parts.length !== 3 || parts[0] !== 'PRESENTA') return reject('Invalid QR code');
@@ -439,44 +483,22 @@ const mount = (app) => {
     if (!e || e.status !== 'published' || e.qr_token !== parts[2]) return reject('Invalid QR code');
     const reg = db.data.registrations.find((r) => r.event_id === e.id && r.student_id === req.user.id && r.status === 'reserved');
     if (!reg) return reject('You have no reserved seat for this event', 403);
-    if (reg.left_at) return reject('You left the venue within 5 minutes of checking in, so your attendance is not valid', 403);
     if (reg.attended) return reject('Attendance was already recorded', 409);
     const t = Date.now();
     if (t < new Date(e.starts_at) - 60 * 60 * 1000) return reject('Check-in opens one hour before the event starts');
     if (t > new Date(e.ends_at)) return reject('This event has already ended');
-    if (!e.geo) return reject('The organizer has not set the venue location yet');
-    const here = geoIn(req.body);
-    if (!here) return reject('Your location is required to check in. Allow location access and try again.');
-    const dist = distanceM(here, e.geo);
-    if (dist > e.radius_m) return reject('You are about ' + Math.round(dist) + ' m from the venue. Check-in works within ' + e.radius_m + ' m.', 403);
     reg.attended = true;
     reg.attended_at = db.now();
-    await db.save();
+    db.save();
     db.log(req.user, 'attendance', e.title);
-    db.notify(req.user.id, 'Attendance recorded', 'You were checked in to "' + e.title + '". Stay within the venue for 5 minutes to keep your attendance.');
-    res.json({ valid: true, message: 'Attendance recorded', attended_at: reg.attended_at, monitor_until: new Date(t + ATTEND_WINDOW_MS).toISOString(), event: { id: e.id, title: e.title, venue: e.venue } });
+    db.notify(req.user.id, 'Attendance recorded', 'You were checked in to "' + e.title + '".');
+    res.json({ valid: true, message: 'Attendance recorded', attended_at: reg.attended_at, event: { id: e.id, title: e.title, venue: e.venue } });
   }));
 
-  app.post('/api/attendance/ping', authenticate, requireRole('student'), wrap(async (req, res) => {
-    const e = db.data.events.find((x) => x.id === clean(req.body && req.body.event_id));
-    const here = geoIn(req.body);
-    const reg = e && db.data.registrations.find((r) => r.event_id === e.id && r.student_id === req.user.id && r.attended);
-    if (!reg || !here || !e.geo) return res.json({ active: false });
-    if (Date.now() - new Date(reg.attended_at) > ATTEND_WINDOW_MS) return res.json({ active: false });
-    if (distanceM(here, e.geo) <= e.radius_m) return res.json({ active: true });
-    reg.attended = false;
-    reg.left_at = db.now();
-    await db.save();
-    db.log(req.user, 'left_venue', e.title);
-    const message = 'You left the venue within 5 minutes of checking in, so your attendance is not valid.';
-    db.notify(req.user.id, 'Attendance not valid', message);
-    res.json({ active: false, left: true, message });
-  }));
-
-  app.post('/api/events/:id/report', ...orgAccess, wrap(async (req, res) => {
+  app.post('/api/events/:id/report', ...orgAccess, wrap((req, res) => {
     const e = findEvent(req, res, 'own');
     if (!e) return;
-    const rows = attendanceRows(e).map((r) => ({ ...r, status: r.attended ? 'Present' : r.left ? 'Left the venue' : 'Absent' }));
+    const rows = attendanceRows(e).map((r) => ({ ...r, status: r.attended ? 'Present' : 'Absent' }));
     const stats = statsOf(rows);
     let rep = db.data.reports.find((r) => r.event_id === e.id);
     if (!rep) {
@@ -498,7 +520,7 @@ const mount = (app) => {
       generated_by: req.user.name,
       rows
     });
-    await db.save();
+    db.save();
     db.log(req.user, 'report_generate', e.title);
     res.json({ message: 'Attendance report saved', report: rep });
   }));

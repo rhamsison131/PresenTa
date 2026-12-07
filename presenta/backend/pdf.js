@@ -1,5 +1,3 @@
-const PDFDocument = require('pdfkit');
-
 const fmt = (iso) =>
   iso ? new Date(iso).toLocaleString('en-PH', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }) : '-';
 const fmtTime = (iso) => (iso ? new Date(iso).toLocaleTimeString('en-PH', { hour: 'numeric', minute: '2-digit' }) : '-');
@@ -15,6 +13,12 @@ const COLS = [
 ];
 
 const send = (report, res) => {
+  let PDFDocument;
+  try {
+    PDFDocument = require('pdfkit');
+  } catch (err) {
+    return res.status(500).json({ message: 'PDF library missing. Run npm install in the backend folder.' });
+  }
   const doc = new PDFDocument({ size: 'A4', margin: 40, bufferPages: true });
   res.setHeader('Content-Type', 'application/pdf');
   res.setHeader('Content-Disposition', 'attachment; filename="attendance-report.pdf"');
@@ -34,7 +38,6 @@ const send = (report, res) => {
     ['Date', fmt(report.event_date)],
     ['School year', report.school_year],
     ['Registered', report.total_registered],
-    ['Walk-ins', report.total_walk_ins || 0],
     ['Present', report.total_present],
     ['Absent', report.total_absent],
     ['Attendance rate', report.rate + '%'],
@@ -45,7 +48,7 @@ const send = (report, res) => {
   doc.moveDown(0.8);
 
   const header = (y) => {
-    doc.rect(left, y, width, 20).fill('#f06ad8');
+    doc.rect(left, y, width, 20).fill('#030164');
     let x = left;
     doc.font('Helvetica-Bold').fontSize(8).fillColor('#ffffff');
     COLS.forEach((c) => {
@@ -72,7 +75,7 @@ const send = (report, res) => {
       doc.addPage();
       y = header(doc.page.margins.top);
     }
-    if (i % 2) doc.rect(left, y, width, h).fill('#f6f4fd');
+    if (i % 2) doc.rect(left, y, width, h).fill('#f3f4fc');
     let x = left;
     COLS.forEach((c) => {
       const color = c.key === 'status' ? (r.status === 'Present' ? '#15803d' : '#b91c1c') : '#1d1a3b';

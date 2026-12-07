@@ -1,10 +1,11 @@
 const crypto = require('crypto');
-const { createClient } = require('@supabase/supabase-js');
+const fs = require('fs');
+const path = require('path');
 const mailer = require('./mailer');
 
 const ROW_ID = 'main';
 const COLLECTIONS = ['users', 'orgs', 'events', 'registrations', 'notifications', 'reports', 'logs'];
-const ALL_PRIVS = ['verify_accounts', 'manage_subscriptions', 'monitor_events', 'view_reports', 'manage_events', 'approve_events'];
+const ALL_PRIVS = ['verify_accounts', 'monitor_events', 'view_reports', 'manage_events', 'approve_events'];
 const DEPARTMENTS = [
   'College of Arts and Sciences',
   'College of Computer Studies',
@@ -20,29 +21,34 @@ const YEARS = ['1', '2', '3', '4'];
 const DEFAULT_PRIVS = {
   student: [],
   organization: ['manage_events'],
-  personnel: ['verify_accounts', 'manage_subscriptions', 'monitor_events', 'view_reports', 'approve_events'],
+  personnel: ['verify_accounts', 'monitor_events', 'view_reports', 'approve_events'],
   superadmin: ALL_PRIVS.slice()
 };
 
-const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_KEY, {
-  auth: { persistSession: false }
-});
+// Cloud mode uses Supabase. When SUPABASE_URL / SUPABASE_SERVICE_KEY are not set, the app runs
+// locally and keeps everything in backend/local-data.json (first run copies attendance-data.json).
+const USE_SUPABASE = Boolean(process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_KEY);
+const supabase = USE_SUPABASE
+  ? require('@supabase/supabase-js').createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_KEY, {
+      auth: { persistSession: false }
+    })
+  : null;
+const LOCAL_FILE = path.join(__dirname, 'local-data.json');
+const SEED_FILE = path.join(__dirname, 'attendance-data.json');
+if (!USE_SUPABASE) console.log('Presenta: running in LOCAL mode (data in backend/local-data.json)');
 
 const data = {};
-const meta = { rev: '' };
 let queue = Promise.resolve();
 
 const persist = async () => {
-  try {
-    const stamp = new Date().toISOString();
-    const { error } = await supabase
-      .from('app_state')
-      .upsert({ id: ROW_ID, data, updated_at: stamp });
-    if (error) console.error('Supabase save failed:', error.message);
-    else meta.rev = stamp;
-  } catch (err) {
-    console.error('Supabase save failed:', err.message);
+  if (!USE_SUPABASE) {
+    try { fs.writeFileSync(LOCAL_FILE, JSON.stringify(data, null, 2)); } catch (e) { console.error('Local save failed:', e.message); }
+    return;
   }
+  const { error } = await supabase
+    .from('app_state')
+    .upsert({ id: ROW_ID, data, updated_at: new Date().toISOString() });
+  if (error) console.error('Supabase save failed:', error.message);
 };
 
 const save = () => {
@@ -58,31 +64,41 @@ const normalize = () => {
   });
   if (!data.settings || typeof data.settings !== 'object') data.settings = {};
   data.settings = {
-    wallet_name: '',
-    wallet_number: '',
-    wallet_qr: '',
-    paid_rate: 5,
-    free_fee: 100,
-    semester: { start: '', end: '' },
+    profile_window: { start: '', end: '' },
     ...data.settings
   };
+  ['wallet_name', 'wallet_number', 'wallet_qr', 'paid_rate', 'free_fee'].forEach((k) => { delete data.settings[k]; });
+  data.events.forEach((e) => { delete e.payment; });
   data.users.forEach((u) => {
     u.email = String(u.email || '').toLowerCase();
     if (!Array.isArray(u.privileges)) u.privileges = (DEFAULT_PRIVS[u.role] || []).slice();
     if (!u.status) u.status = 'active';
+    u.privileges = u.privileges.filter((p) => p !== 'manage_subscriptions');
   });
 };
 
 const load = async () => {
-  await queue;
+  if (!USE_SUPABASE) {
+    const file = fs.existsSync(LOCAL_FILE) ? LOCAL_FILE : SEED_FILE;
+    let saved = {};
+    try { saved = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { saved = {}; }
+    Object.assign(data, saved);
+    normalize();
+    if (!data.approvalMigrated) {
+      data.users.forEach((u) => {
+        if (u.role === 'personnel' && !u.privileges.includes('approve_events')) u.privileges.push('approve_events');
+      });
+      data.approvalMigrated = true;
+    }
+    await save();
+    return;
+  }
   const { data: row, error } = await supabase
     .from('app_state')
-    .select('data, updated_at')
+    .select('data')
     .eq('id', ROW_ID)
     .maybeSingle();
   if (error) throw new Error('Supabase load failed: ' + error.message);
-  meta.rev = (row && row.updated_at) || meta.rev;
-  Object.keys(data).forEach((k) => delete data[k]);
   Object.assign(data, (row && row.data) || {});
   normalize();
   if (!data.approvalMigrated) {
@@ -96,7 +112,6 @@ const load = async () => {
 
 const ready = load();
 ready.catch((err) => console.error(err.message));
-const reload = () => load();
 
 const uid = (prefix) => prefix + crypto.randomBytes(6).toString('hex');
 const now = () => new Date().toISOString();
@@ -133,19 +148,11 @@ const notify = (userId, title, message) => {
 };
 
 const windowState = () => {
-  const sem = data.settings.semester || {};
-  const s = sem.start ? new Date(sem.start + 'T00:00:00+08:00').getTime() : NaN;
-  const e = sem.end ? new Date(sem.end + 'T23:59:59.999+08:00').getTime() : NaN;
+  const w = data.settings.profile_window || {};
+  const s = w.start ? new Date(w.start).getTime() : NaN;
+  const e = w.end ? new Date(w.end).getTime() : NaN;
   const t = Date.now();
-  const set = !isNaN(s) && !isNaN(e);
-  const during = set && t >= s && t <= e;
-  return {
-    open: !during,
-    state: !set ? 'none' : during ? 'during' : t < s ? 'before' : 'after',
-    start: sem.start || '',
-    end: sem.end || '',
-    locks_at: set && t < s ? new Date(s).toISOString() : ''
-  };
+  return { open: !isNaN(s) && !isNaN(e) && t >= s && t <= e, start: w.start || '', end: w.end || '' };
 };
 
 const sweepAccreditation = () => {
@@ -175,9 +182,7 @@ const pub = (u) => {
     profile_locked,
     edit_credits: u.edit_credits || 0,
     profile_window_open: win.open,
-    profile_window_end: win.locks_at,
-    semester_start: win.start,
-    semester_end: win.end,
+    profile_window_end: win.end,
     member_org_name: member ? member.name : '',
     org_name: org ? org.name : null,
     org_status: org ? org.status : null,
@@ -187,10 +192,7 @@ const pub = (u) => {
 
 module.exports = {
   data,
-  meta,
   ready,
-  reload,
-  supabase,
   save,
   flush,
   uid,

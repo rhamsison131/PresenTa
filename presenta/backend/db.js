@@ -4,7 +4,7 @@ const mailer = require('./mailer');
 
 const ROW_ID = 'main';
 const COLLECTIONS = ['users', 'orgs', 'events', 'registrations', 'notifications', 'reports', 'logs'];
-const ALL_PRIVS = ['verify_accounts', 'manage_subscriptions', 'monitor_events', 'view_reports', 'manage_events', 'approve_events'];
+const ALL_PRIVS = ['verify_accounts', 'monitor_events', 'view_reports', 'manage_events', 'approve_events'];
 const DEPARTMENTS = [
   'College of Arts and Sciences',
   'College of Computer Studies',
@@ -20,7 +20,7 @@ const YEARS = ['1', '2', '3', '4'];
 const DEFAULT_PRIVS = {
   student: [],
   organization: ['manage_events'],
-  personnel: ['verify_accounts', 'manage_subscriptions', 'monitor_events', 'view_reports', 'approve_events'],
+  personnel: ['verify_accounts', 'monitor_events', 'view_reports', 'approve_events'],
   superadmin: ALL_PRIVS.slice()
 };
 
@@ -51,18 +51,16 @@ const normalize = () => {
   });
   if (!data.settings || typeof data.settings !== 'object') data.settings = {};
   data.settings = {
-    wallet_name: '',
-    wallet_number: '',
-    wallet_qr: '',
-    paid_rate: 5,
-    free_fee: 100,
     profile_window: { start: '', end: '' },
     ...data.settings
   };
+  ['wallet_name', 'wallet_number', 'wallet_qr', 'paid_rate', 'free_fee'].forEach((k) => { delete data.settings[k]; });
+  data.events.forEach((e) => { delete e.payment; });
   data.users.forEach((u) => {
     u.email = String(u.email || '').toLowerCase();
     if (!Array.isArray(u.privileges)) u.privileges = (DEFAULT_PRIVS[u.role] || []).slice();
     if (!u.status) u.status = 'active';
+    u.privileges = u.privileges.filter((p) => p !== 'manage_subscriptions');
   });
 };
 

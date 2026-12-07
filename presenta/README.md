@@ -31,7 +31,7 @@ Open http://localhost:4000
 ## Profiles and SAO messages
 
 - Everyone can edit their own profile. A student's profile is locked once SAO/admin approves the account.
-- SAO personnel write a message when they approve, hold or disapprove a student account, an organization, or an event/payment. Messages arrive as a notification (and email when SMTP is set). The Message button sends a free-form note to a user or organization.
+- SAO personnel write a message when they approve, hold or disapprove a student account, an organization, or an event. Messages arrive as a notification (and email when SMTP is set). The Message button sends a free-form note to a user or organization.
 
 ## Notes
 

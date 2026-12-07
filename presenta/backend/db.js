@@ -1,11 +1,10 @@
 const crypto = require('crypto');
-const fs = require('fs');
-const path = require('path');
+const { createClient } = require('@supabase/supabase-js');
 const mailer = require('./mailer');
 
 const ROW_ID = 'main';
 const COLLECTIONS = ['users', 'orgs', 'events', 'registrations', 'notifications', 'reports', 'logs'];
-const ALL_PRIVS = ['verify_accounts', 'monitor_events', 'view_reports', 'manage_events', 'approve_events'];
+const ALL_PRIVS = ['verify_accounts', 'manage_subscriptions', 'monitor_events', 'view_reports', 'manage_events', 'approve_events'];
 const DEPARTMENTS = [
   'College of Arts and Sciences',
   'College of Computer Studies',
@@ -21,30 +20,18 @@ const YEARS = ['1', '2', '3', '4'];
 const DEFAULT_PRIVS = {
   student: [],
   organization: ['manage_events'],
-  personnel: ['verify_accounts', 'monitor_events', 'view_reports', 'approve_events'],
+  personnel: ['verify_accounts', 'manage_subscriptions', 'monitor_events', 'view_reports', 'approve_events'],
   superadmin: ALL_PRIVS.slice()
 };
 
-// Cloud mode uses Supabase. When SUPABASE_URL / SUPABASE_SERVICE_KEY are not set, the app runs
-// locally and keeps everything in backend/local-data.json (first run copies attendance-data.json).
-const USE_SUPABASE = Boolean(process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_KEY);
-const supabase = USE_SUPABASE
-  ? require('@supabase/supabase-js').createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_KEY, {
-      auth: { persistSession: false }
-    })
-  : null;
-const LOCAL_FILE = path.join(__dirname, 'local-data.json');
-const SEED_FILE = path.join(__dirname, 'attendance-data.json');
-if (!USE_SUPABASE) console.log('Presenta: running in LOCAL mode (data in backend/local-data.json)');
+const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_KEY, {
+  auth: { persistSession: false }
+});
 
 const data = {};
 let queue = Promise.resolve();
 
 const persist = async () => {
-  if (!USE_SUPABASE) {
-    try { fs.writeFileSync(LOCAL_FILE, JSON.stringify(data, null, 2)); } catch (e) { console.error('Local save failed:', e.message); }
-    return;
-  }
   const { error } = await supabase
     .from('app_state')
     .upsert({ id: ROW_ID, data, updated_at: new Date().toISOString() });
@@ -64,35 +51,22 @@ const normalize = () => {
   });
   if (!data.settings || typeof data.settings !== 'object') data.settings = {};
   data.settings = {
+    wallet_name: '',
+    wallet_number: '',
+    wallet_qr: '',
+    paid_rate: 5,
+    free_fee: 100,
     profile_window: { start: '', end: '' },
     ...data.settings
   };
-  ['wallet_name', 'wallet_number', 'wallet_qr', 'paid_rate', 'free_fee'].forEach((k) => { delete data.settings[k]; });
-  data.events.forEach((e) => { delete e.payment; });
   data.users.forEach((u) => {
     u.email = String(u.email || '').toLowerCase();
     if (!Array.isArray(u.privileges)) u.privileges = (DEFAULT_PRIVS[u.role] || []).slice();
     if (!u.status) u.status = 'active';
-    u.privileges = u.privileges.filter((p) => p !== 'manage_subscriptions');
   });
 };
 
 const load = async () => {
-  if (!USE_SUPABASE) {
-    const file = fs.existsSync(LOCAL_FILE) ? LOCAL_FILE : SEED_FILE;
-    let saved = {};
-    try { saved = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { saved = {}; }
-    Object.assign(data, saved);
-    normalize();
-    if (!data.approvalMigrated) {
-      data.users.forEach((u) => {
-        if (u.role === 'personnel' && !u.privileges.includes('approve_events')) u.privileges.push('approve_events');
-      });
-      data.approvalMigrated = true;
-    }
-    await save();
-    return;
-  }
   const { data: row, error } = await supabase
     .from('app_state')
     .select('data')
